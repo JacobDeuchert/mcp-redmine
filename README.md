@@ -149,6 +149,7 @@ Only do this over trusted networks or TLS - the header carries a credential.
 | `REDMINE_RESPONSE_FORMAT` | No | `yaml` | Response format: `yaml` or `json`. Controls how API responses are formatted |
 | `REDMINE_PROJECT` | No | (none) | Default project id or identifier for the curated tools. When set, `project` can be omitted on search/create/log-time; pass `project: "all"` to span every project |
 | `REDMINE_ALLOWED_DIRECTORIES` | For upload/download | (disabled) | **Required for file operations.** Comma-separated list of directories where upload/download are allowed (e.g., `/tmp,/home/user/uploads`). Upload/download are disabled if not set for security |
+| `REDMINE_UPLOAD_NOTE` | No | (empty) | Text appended to the `files` description of `redmine_attach_files`. Use it to tell clients where to save files when they see the upload directory at a different path than the server (e.g. `"On the dev VM save into /mnt/share/uploads and pass the bare filename."`) |
 | `REDMINE_DANGEROUSLY_ACCEPT_INVALID_CERTS` | No | (disabled) | Set to `1` to disable SSL certificate verification. Use only for self-signed certs in trusted environments |
 | `REDMINE_CA_BUNDLE` | No | (system CAs) | Path to a custom CA certificate bundle (e.g. `/path/to/ca.crt`) for Redmine instances using a private certificate chain. Prefer this over disabling verification |
 | `REDMINE_READ_ONLY` | No | (disabled) | Set to `1` to only allow GET requests. All writing operations (POST/PUT/DELETE, including uploads) are refused |
@@ -239,6 +240,25 @@ they do not cover.
     upload:
       id: 7
       token: "7.ed32257a2ab0f7526c0d72c32994c58b131bb2c0775f7aa84aae01ea8397ea54"
+  error: ""
+  ```
+
+- **redmine_attach_files**
+  - Attach one or more files (e.g. screenshots) to an issue in a single update, optionally with a note
+  - **Requires `REDMINE_ALLOWED_DIRECTORIES` to be set**
+  - Inputs:
+    - `issue_id` (integer): The issue to attach to
+    - `files` (list of strings): Paths to attach. Relative paths resolve against the first allowed directory,
+      absolute paths must be within the allowed directories. All paths are checked before anything is uploaded
+    - `notes` (string, optional): Comment added in the same journal entry; reference images inline with `!shot.png!`
+    - `private_notes` (boolean, optional): Mark the note as private
+  - Returns YAML string:
+  ```yaml
+  status_code: 204
+  body:
+    issue_id: 42
+    attached:
+    - shot.png
   error: ""
   ```
 

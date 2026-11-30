@@ -273,3 +273,84 @@ def test_known_arguments_still_work(capture_requests):
                                        "data": {"checklist": {"is_done": 1}}})
     assert not result.is_error
     assert capture_requests[0]["json"] == {"checklist": {"is_done": 1}}
+
+
+# redmine_attach_files: upload from the shared drop folder and attach in one update
+
+@pytest.fixture
+def attach_env(monkeypatch, tmp_path):
+    """Allowed dir = tmp_path; fake Redmine that hands out upload tokens and accepts the PUT."""
+    monkeypatch.setattr(server, "REDMINE_ALLOWED_DIRECTORIES", [tmp_path])
+    calls = []
+
+    def fake_request(method, url, **kwargs):
+        calls.append({"method": method, "url": url, **kwargs})
+        if url.endswith("uploads.json"):
+            return FakeResponse(status_code=201, json_body={"upload": {"token": f"tok{len(calls)}"}})
+        return FakeResponse(status_code=204)
+
+    monkeypatch.setattr(server._http_client, "request", fake_request)
+    return tmp_path, calls
+
+
+def test_attach_files_uploads_then_attaches_with_note(attach_env):
+    tmp_path, calls = attach_env
+    (tmp_path / "shot.png").write_bytes(b"\x89PNG fake")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "log.txt").write_bytes(b"log")
+
+    result = server.redmine_attach_files(42, ["shot.png", str(tmp_path / "sub" / "log.txt")],
+                                         notes="See !shot.png!")
+
+    assert [c["url"].rsplit("/", 1)[-1] for c in calls] == ["uploads.json", "uploads.json", "42.json"]
+    assert calls[0]["params"] == {"filename": "shot.png"}
+    assert calls[0]["content"] == b"\x89PNG fake"
+    assert calls[0]["headers"]["Content-Type"] == "application/octet-stream"
+    assert calls[2]["method"] == "put"
+    assert calls[2]["json"] == {"issue": {"notes": "See !shot.png!", "uploads": [
+        {"token": "tok1", "filename": "shot.png", "content_type": "image/png"},
+        {"token": "tok2", "filename": "log.txt", "content_type": "text/plain"},
+    ]}}
+    assert "attached:" in result and "shot.png" in result and "error: ''" in result
+
+
+def test_attach_files_private_note(attach_env):
+    tmp_path, calls = attach_env
+    (tmp_path / "a.png").write_bytes(b"x")
+    server.redmine_attach_files(1, ["a.png"], notes="n", private_notes=True)
+    assert calls[-1]["json"]["issue"]["private_notes"] is True
+
+
+@pytest.mark.parametrize("bad", ["../escape.png", "/etc/passwd", "missing.png", "sub"])
+def test_attach_files_rejects_bad_paths_before_any_upload(attach_env, bad):
+    tmp_path, calls = attach_env
+    (tmp_path / "ok.png").write_bytes(b"x")
+    (tmp_path / "sub").mkdir()
+    (tmp_path.parent / "escape.png").write_bytes(b"x")
+
+    result = server.redmine_attach_files(1, ["ok.png", bad])
+
+    assert "error: ''" not in result
+    assert calls == []  # nothing uploaded, so no orphaned uploads
+
+
+def test_attach_files_disabled_without_allowed_dirs(attach_env, monkeypatch):
+    _, calls = attach_env
+    monkeypatch.setattr(server, "REDMINE_ALLOWED_DIRECTORIES", [])
+    result = server.redmine_attach_files(1, ["shot.png"])
+    assert "REDMINE_ALLOWED_DIRECTORIES not configured" in result
+    assert calls == []
+
+
+def test_attach_files_stops_when_upload_fails(attach_env, monkeypatch):
+    tmp_path, calls = attach_env
+    (tmp_path / "a.png").write_bytes(b"x")
+    monkeypatch.setattr(server._http_client, "request",
+                        lambda method, url, **kw: calls.append(url) or FakeResponse(status_code=422, json_body={"errors": ["too big"]}))
+    result = server.redmine_attach_files(1, ["a.png"])
+    assert "returned no token" in result
+    assert len(calls) == 1  # no PUT after a failed upload
+
+
+def test_attach_files_requires_files(attach_env):
+    assert "No files given" in server.redmine_attach_files(1, [])

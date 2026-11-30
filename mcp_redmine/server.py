@@ -1,4 +1,4 @@
-import os, yaml, pathlib, json, uuid, threading
+import os, yaml, pathlib, json, uuid, threading, mimetypes
 from urllib.parse import urljoin
 
 import httpx
@@ -37,6 +37,10 @@ REDMINE_ALLOWED_DIRECTORIES = [
     if d.strip()
 ]
 
+# Where clients should save files for redmine_attach_files, shown in its description. On a shared
+# deployment the server reads the folder at one path while each client machine sees it at another.
+REDMINE_UPLOAD_NOTE = os.environ.get('REDMINE_UPLOAD_NOTE', '').strip()
+
 # SSL verification (disabled only when explicitly set to "1")
 REDMINE_DANGEROUSLY_ACCEPT_INVALID_CERTS = os.environ.get('REDMINE_DANGEROUSLY_ACCEPT_INVALID_CERTS') == '1'
 
@@ -69,6 +73,7 @@ if "REDMINE_REQUEST_INSTRUCTIONS" in os.environ:
         REDMINE_REQUEST_INSTRUCTIONS = f.read()
 else:
     REDMINE_REQUEST_INSTRUCTIONS = ""
+
 
 
 # Core
@@ -394,6 +399,68 @@ def redmine_download(attachment_id: int, save_path: str, filename: str | None = 
         return format_response({"status_code": 200, "body": {"saved_to": str(path), "filename": filename}, "error": ""})
     except Exception as e:
         return format_response({"status_code": 0, "body": None, "error": f"{e.__class__.__name__}: {e}"})
+
+@mcp.tool(description="""
+Attach files (e.g. screenshots) to an issue, optionally with a note in the same journal entry
+
+Uploads each file and attaches them all to the issue in one update. Reference an image inline in the note
+with !filename.png! (Textile) or ![](filename.png) (Markdown), matching the instance's text format.
+
+Args:
+    issue_id: The issue id
+    files: File paths to attach. Relative paths resolve against the server's upload directory; absolute
+           paths must be within REDMINE_ALLOWED_DIRECTORIES. {}
+    notes: Optional comment added together with the attachments
+    private_notes: Mark the note as private
+
+Returns:
+    str: YAML string containing response status code, body (the attached filenames) and error message
+""".format(REDMINE_UPLOAD_NOTE).strip())
+def redmine_attach_files(issue_id: int, files: list[str], notes: str = None, private_notes: bool = False,
+                         ctx: Context = None) -> str:
+    if not files:
+        return format_response({"status_code": 0, "body": None, "error": "No files given"})
+
+    # Validate everything before uploading anything, so a bad path doesn't leave orphaned uploads
+    paths = []
+    for file in files:
+        candidate = pathlib.Path(file).expanduser()
+        if not candidate.is_absolute() and REDMINE_ALLOWED_DIRECTORIES:
+            candidate = REDMINE_ALLOWED_DIRECTORIES[0] / candidate
+        error, path = validate_path(str(candidate), must_exist=True)
+        if not error and not path.is_file():
+            error = f"Not a file: {path}"
+        if error:
+            return format_response({"status_code": 0, "body": None, "error": error})
+        paths.append(path)
+
+    uploads = []
+    for path in paths:
+        try:
+            content = path.read_bytes()
+        except Exception as e:
+            return format_response({"status_code": 0, "body": None, "error": f"{e.__class__.__name__}: {e}"})
+
+        result = request(path='uploads.json', method='post', params={'filename': path.name},
+                         content_type='application/octet-stream', content=content, ctx=ctx)
+        token = (result["body"] or {}).get("upload", {}).get("token") if isinstance(result["body"], dict) else None
+        if not token:
+            result["error"] = result["error"] or f"Upload of {path.name} returned no token"
+            return format_response(result)
+
+        uploads.append({"token": token, "filename": path.name,
+                        "content_type": mimetypes.guess_type(path.name)[0] or "application/octet-stream"})
+
+    issue = {"uploads": uploads}
+    if notes:
+        issue["notes"] = notes
+        if private_notes:
+            issue["private_notes"] = True
+
+    result = request(f"issues/{issue_id}.json", method="put", data={"issue": issue}, ctx=ctx)
+    if not result["error"]:
+        result["body"] = {"issue_id": issue_id, "attached": [u["filename"] for u in uploads]}
+    return format_response(result)
 
 # Curated tools
 PROJECT_NOTE = (
