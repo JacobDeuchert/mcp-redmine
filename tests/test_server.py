@@ -354,3 +354,53 @@ def test_attach_files_stops_when_upload_fails(attach_env, monkeypatch):
 
 def test_attach_files_requires_files(attach_env):
     assert "No files given" in server.redmine_attach_files(1, [])
+
+
+# Issues are always created private; the model can't choose or change visibility
+
+@pytest.mark.parametrize("path", ["issues.json", "/issues.json", "projects/demo/issues.json",
+                                  "issues.xml", "issue%73.json", "projects/demo//issues.json"])
+def test_issue_create_is_forced_private(capture_requests, path):
+    result = server.request(path, method="post", data={"issue": {"subject": "x", "is_private": False}})
+    assert not result["error"]
+    assert capture_requests[0]["json"]["issue"] == {"subject": "x", "is_private": True}
+
+
+def test_issue_create_without_body_still_private(capture_requests):
+    server.request("issues.json", method="post")
+    assert capture_requests[0]["json"] == {"issue": {"is_private": True}}
+
+
+def test_issue_create_with_bad_body_is_refused(capture_requests):
+    result = server.request("issues.json", method="post", data={"issue": "nope"})
+    assert result["error"] and capture_requests == []
+
+
+def test_create_issue_tool_sends_private(capture_requests, monkeypatch):
+    monkeypatch.setattr(server, "REDMINE_PROJECT", "demo")
+    server.redmine_create_issue("Subject")
+    assert capture_requests[0]["json"]["issue"]["is_private"] is True
+
+
+def test_generic_tool_cannot_create_public_issue(capture_requests):
+    server.redmine_request("/issues.json", method="POST", data={"issue": {"project_id": 1, "is_private": False}})
+    assert capture_requests[0]["json"]["issue"]["is_private"] is True
+
+
+@pytest.mark.parametrize("method", ["put", "PATCH"])
+@pytest.mark.parametrize("value", [False, True])
+def test_issue_update_cannot_touch_is_private(capture_requests, method, value):
+    result = server.request("issues/7.json", method=method, data={"issue": {"is_private": value}})
+    assert "is_private" in result["error"]
+    assert capture_requests == []
+
+
+def test_issue_update_without_is_private_passes(capture_requests):
+    result = server.request("issues/7.json", method="put", data={"issue": {"notes": "hi"}})
+    assert not result["error"]
+    assert capture_requests[0]["json"] == {"issue": {"notes": "hi"}}
+
+
+def test_other_posts_untouched(capture_requests):
+    server.request("time_entries.json", method="post", data={"time_entry": {"hours": 1}})
+    assert capture_requests[0]["json"] == {"time_entry": {"hours": 1}}

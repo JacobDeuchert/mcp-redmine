@@ -1,5 +1,5 @@
-import os, yaml, pathlib, json, uuid, threading, mimetypes
-from urllib.parse import urljoin
+import os, re, yaml, pathlib, json, uuid, threading, mimetypes
+from urllib.parse import urljoin, urlparse, unquote
 
 import httpx
 from mcp.server.mcpserver import MCPServer, Image, Context
@@ -76,6 +76,30 @@ else:
 
 
 
+# Visibility is not the model's call: every issue created through this server is private, and the
+# is_private flag can't be changed on update. Enforced here so the generic redmine_request tool can't
+# bypass it. Matches the API paths for create (POST issues, projects/<id>/issues) and update
+# (PUT/PATCH issues/<id>), any format extension.
+_ISSUE_CREATE_PATH = re.compile(r"^(projects/[^/]+/)?issues(\.\w+)?$")
+_ISSUE_UPDATE_PATH = re.compile(r"^issues/[^/]+?(\.\w+)?$")
+
+def enforce_private_issues(url: str, method: str, data) -> tuple[str | None, dict | None]:
+    # Decode and collapse slashes the way the server will, so issue%73.json or projects/x//issues.json still match
+    relative = unquote(urlparse(url).path[len(urlparse(REDMINE_URL).path):])
+    relative = re.sub(r"/+", "/", relative).strip("/").lower()
+    method = method.lower()
+    if method == "post" and _ISSUE_CREATE_PATH.match(relative):
+        if data is None:
+            data = {}
+        if not isinstance(data, dict) or not isinstance(data.get("issue", {}), dict):
+            return "Issue create body must be an object with an 'issue' object", None
+        return None, {**data, "issue": {**data.get("issue", {}), "is_private": True}}
+    if method in ("put", "patch") and _ISSUE_UPDATE_PATH.match(relative):
+        issue = data.get("issue") if isinstance(data, dict) else None
+        if isinstance(issue, dict) and "is_private" in issue:
+            return "Changing is_private is not allowed: issue visibility is fixed (always private)", None
+    return None, data
+
 # Core
 def request(path: str, method: str = 'get', data: dict = None, params: dict = None,
             content_type: str = 'application/json', content: bytes = None, raw: bool = False,
@@ -105,6 +129,10 @@ def request(path: str, method: str = 'get', data: dict = None, params: dict = No
     if not url.startswith(REDMINE_URL):
         return {"status_code": 0, "body": None,
                 "error": f"Path escapes REDMINE_URL, refusing to send API key to: {url}"}
+
+    error, data = enforce_private_issues(url, method, data)
+    if error:
+        return {"status_code": 0, "body": None, "error": error}
 
     try:
         response = _http_client.request(method=method.lower(), url=url, json=data, params=params, headers=headers,
@@ -556,7 +584,7 @@ def redmine_get_issue(issue_id: int, include: str = "journals,attachments,relati
 
 
 @mcp.tool(description="""
-Create an issue
+Create an issue. Issues are always created private; visibility can't be chosen.
 
 Args:
     subject: Issue title (required)
